@@ -16,7 +16,8 @@ from transformers.quantizers import AutoHfQuantizer
 from .profiler import LayeredProfiler
 
 from .utils import clean_memory, load_layer, layer_tensor_names, load_layer_subset, \
-    find_or_create_local_splitted_path
+    find_or_create_local_splitted_path, load_merged_ngram_embedding, \
+    open_ngram_mmap_table, MmapEmbedding, _force_meta_embeddings, default_device
 from .persist import ModelPersister
 
 try:
@@ -80,16 +81,18 @@ class AirLLMBaseModel:
                                  'norm': 'model.norm',
                                  'lm_head': 'lm_head'}
 
-    def __init__(self, model_local_path_or_repo_id, device="cuda:0", dtype=None, max_seq_len=512,
+    def __init__(self, model_local_path_or_repo_id, device=None, dtype=None, max_seq_len=512,
                  layer_shards_saving_path=None, profiling_mode=False, compression=None,
-                 hf_token=None, prefetching=True, delete_original=False):
+                 hf_token=None, prefetching=True, delete_original=False,
+                 install_hooks=True, load_resident=True, clean_memory_per_layer=True):
         """
         Parameters
         ----------
         model_local_path_or_repo_id : str or Path
             path to the local model checkpoint or huggingface repo id
         device : str, optional
-            device, by default "cuda:0"
+            runtime device. By default the best available is picked: CUDA, else Apple MPS,
+            else CPU. Pass an explicit value (e.g. "cuda:1", "cpu") to override.
         dtype : torch.dtype, optional
             runtime dtype; defaults to the model's own config.torch_dtype (usually bfloat16 for
             modern models). float16 has too narrow a range for very deep models and overflows to
@@ -108,6 +111,20 @@ class AirLLMBaseModel:
             overlap the next layer's disk load with the current layer's compute
         delete_original: bool, optional
             delete the original downloaded checkpoint after splitting to save disk space
+        install_hooks: bool, optional
+            attach inference streaming hooks. Training drives load/evict itself, so LoRA
+            training passes False — the hooks call ``module.to('meta')`` after forward and
+            that breaks backward.
+        load_resident: bool, optional
+            load ``resident`` modules (e.g. a vision tower) onto the GPU. Text-only LoRA
+            training leaves them on meta.
+        clean_memory_per_layer: bool, optional
+            run ``clean_memory()`` (gc.collect, malloc_trim, torch.cuda.empty_cache) after every
+            streamed layer, default True. The evicted weights are freed by reference counting
+            anyway; with a transformers model in memory a full ``gc.collect()`` takes ~0.1 s, so
+            this costs seconds per generated token. False makes decoding several times faster
+            for small and mid-size models, at the cost of a somewhat higher peak VRAM because the
+            CUDA cache is no longer emptied between layers.
         """
 
         self.profiling_mode = profiling_mode
@@ -123,6 +140,7 @@ class AirLLMBaseModel:
                               'To use compression, please install bitsandbytes: `pip install bitsandbytes`')
 
         self.compression = compression
+        self.clean_memory_per_layer = clean_memory_per_layer
         self.hf_token = hf_token
 
         restore_relocated_transformers_symbols()
@@ -137,7 +155,7 @@ class AirLLMBaseModel:
             hf_token=hf_token,
             delete_original=delete_original)
 
-        self.running_device = device
+        self.running_device = device if device is not None else default_device()
         self.device = torch.device(self.running_device)
 
         # Prefer transformers' native implementation; only trust the model's bundled remote code when
@@ -197,8 +215,11 @@ class AirLLMBaseModel:
         self.max_seq_len = max_seq_len
 
         self.set_layers_from_layer_names()
-        self._load_resident_modules()
-        self._install_streaming_hooks()
+        if load_resident:
+            self._load_resident_modules()
+        self._load_cpu_resident_modules()
+        if install_hooks:
+            self._install_streaming_hooks()
 
     # ---- customization hooks for subclasses -------------------------------------------------
 
@@ -289,29 +310,30 @@ class AirLLMBaseModel:
             "trust_remote_code": self.trust_remote_code,
         }
         errors = []
-        for name, cls in self._auto_model_classes():
-            try:
-                with init_empty_weights(include_buffers=False):
-                    model = cls.from_config(self.config, **kwargs)
-            except TypeError:
-                # Older Auto factories don't take attn_implementation.
+        with _force_meta_embeddings():
+            for name, cls in self._auto_model_classes():
                 try:
                     with init_empty_weights(include_buffers=False):
-                        model = cls.from_config(self.config, trust_remote_code=self.trust_remote_code)
+                        model = cls.from_config(self.config, **kwargs)
+                except TypeError:
+                    # Older Auto factories don't take attn_implementation.
+                    try:
+                        with init_empty_weights(include_buffers=False):
+                            model = cls.from_config(self.config, trust_remote_code=self.trust_remote_code)
+                    except Exception as e:  # noqa: BLE001 - try the next factory
+                        errors.append(f"{name}: {type(e).__name__}: {e}")
+                        continue
                 except Exception as e:  # noqa: BLE001 - try the next factory
                     errors.append(f"{name}: {type(e).__name__}: {e}")
                     continue
-            except Exception as e:  # noqa: BLE001 - try the next factory
-                errors.append(f"{name}: {type(e).__name__}: {e}")
-                continue
-            if not self._model_matches_layer_names(model):
-                errors.append(
-                    f"{name}: built {type(model).__name__} but it is missing "
-                    f"{self.layer_names_dict['layer_prefix']}"
-                )
-                continue
-            print(f"built empty {type(model).__name__} via {name} (attn={attn_implementation})")
-            return model
+                if not self._model_matches_layer_names(model):
+                    errors.append(
+                        f"{name}: built {type(model).__name__} but it is missing "
+                        f"{self.layer_names_dict['layer_prefix']}"
+                    )
+                    continue
+                print(f"built empty {type(model).__name__} via {name} (attn={attn_implementation})")
+                return model
         raise RuntimeError(
             "Could not instantiate the model on meta from config. "
             f"architecture={getattr(self.config, 'architectures', None)} "
@@ -586,8 +608,15 @@ class AirLLMBaseModel:
     def move_layer_to_device(self, state_dict):
         self._restore_plain_weight_modules(state_dict)
         state_dict = self._decompress_state_dict(state_dict)
+        marker = self.layer_names_dict.get('cpu_resident_marker')
         moved = []
         for param_name in self._param_names_from_state_dict(state_dict):
+            # A nested CPU table (Flash-Next PLE) must never be placed on the GPU, even if a
+            # decoder-layer shard still contains it.
+            if param_name in getattr(self, '_cpu_resident_params', ()):
+                continue
+            if marker and marker in param_name:
+                continue
             if self.hf_quantizer is not None and self._needs_quantization(param_name):
                 # On-the-fly-quantizing schemes (e.g. bitsandbytes) reconstruct the param from the
                 # weight plus companion quant-state tensors carried in state_dict.
@@ -665,6 +694,66 @@ class AirLLMBaseModel:
                 continue
             self.move_layer_to_device(state_dict)
 
+    def _cpu_resident_names(self):
+        """Module prefixes whose weights stay on CPU for the lifetime of the process.
+
+        Flash-Next's n-gram table is the motivating case: transformers already gathers rows onto
+        the embedding's own device, so keeping ~102GB of bf16 on the host is the designed path.
+        Names come from ``cpu_resident`` and from split files matching ``cpu_resident_marker``.
+        """
+        names = list(self.layer_names_dict.get('cpu_resident', []))
+        marker = self.layer_names_dict.get('cpu_resident_marker')
+        if marker:
+            for path in Path(self.checkpoint_path).glob('*.mmap.json'):
+                stem = path.name[:-len('.mmap.json')]
+                if stem.endswith(marker) and stem not in names:
+                    names.append(stem)
+            for path in Path(self.checkpoint_path).glob('*.safetensors'):
+                stem = path.name[:-len('.safetensors')]
+                if stem.endswith(marker) and stem not in names:
+                    names.append(stem)
+        return names
+
+    def _install_mmap_embedding(self, module_name, table):
+        parent_name, _, attr = module_name.rpartition('.')
+        parent = self.model.get_submodule(parent_name)
+        setattr(parent, attr, MmapEmbedding(table))
+
+    def _load_cpu_resident_modules(self):
+        """Load oversized lookup tables onto CPU and never stream them to the GPU.
+
+        Flash-Next's n-gram table is ~102GB bf16. We mmap it from disk so a 64GB host can still
+        run; transformers already gathers rows on ``ngram_embedding.weight.device``.
+        ``module.to('meta')`` after a decoder layer would otherwise evict a child embedding that
+        lives under that layer, so we also record the parameter names and evict selectively.
+        """
+        self._cpu_resident_params = set()
+        for name in self._cpu_resident_names():
+            mmap_meta = Path(self.checkpoint_path) / f"{name}.mmap.json"
+            if mmap_meta.exists():
+                table = open_ngram_mmap_table(self.checkpoint_path, name)
+                self._install_mmap_embedding(name, table)
+                self._cpu_resident_params.add(f"{name}.weight")
+                print(f"cpu-resident mmap embedding: {name} "
+                      f"{tuple(table.shape)} {table.dtype} (gathered from disk, not copied to RAM)")
+                continue
+            try:
+                state_dict = load_merged_ngram_embedding(self.checkpoint_path, name)
+            except FileNotFoundError:
+                continue
+            for param_name, value in state_dict.items():
+                self._adopt_checkpoint_shape(param_name, value)
+                if self._should_load_verbatim(param_name, value):
+                    set_module_tensor_to_device(self.model, param_name, 'cpu', value=value)
+                else:
+                    set_module_tensor_to_device(
+                        self.model, param_name, 'cpu', value=value, dtype=self.running_dtype)
+                self._cpu_resident_params.add(param_name)
+        if self._cpu_resident_params:
+            n = len(self._cpu_resident_params)
+            print(f"cpu-resident modules: left {n} tensors on host RAM "
+                  f"(n-gram / PLE table is gathered on CPU, not streamed to the GPU).")
+
     def _install_streaming_hooks(self):
         # Modules execute in this order during a forward: embed -> layers -> norm -> lm_head.
         n = len(self.layer_names)
@@ -715,6 +804,15 @@ class AirLLMBaseModel:
         if not expert_prefix:
             return
         if type(ModelPersister.get_model_persister()).__name__ != 'SafetensorModelPersister':
+            return
+        if self.compression is not None:
+            # Per-expert loading reads tensors straight out of the shard with load_layer_subset(),
+            # which -- unlike load_layer() -- does not run uncompress_layer_state_dict(). With
+            # compression on, the shard holds a quantized payload plus companion .4bit./.8bit.
+            # quant-state tensors, so streaming subsets of it would hand still-quantized weights to
+            # move_layer_to_device(). Fall back to whole-layer streaming, which does decompress.
+            print("per-expert streaming is not supported together with compression for now; "
+                  "streaming whole layers instead.")
             return
 
         layer_prefix = self.layer_names_dict['layer_prefix']
@@ -814,14 +912,19 @@ class AirLLMBaseModel:
                 self._prefetched_idx = nxt
 
     def _post_hook(self, module, args, output):
-        # module.to('meta') would also evict the experts, which manage their own lifetime, so with
-        # expert streaming we only release exactly what this hook placed.
-        if self.hf_quantizer is not None or getattr(self, '_expert_streaming', False):
+        # module.to('meta') would also evict experts (which manage their own lifetime) and any
+        # cpu-resident child such as Flash-Next's n-gram table, which lives under a decoder layer
+        # but must stay materialised on the host. When any of those are in play, only release the
+        # tensors this hook actually placed.
+        if (self.hf_quantizer is not None
+                or getattr(self, '_expert_streaming', False)
+                or getattr(self, '_cpu_resident_params', None)):
             for param_name in getattr(module, '_airllm_moved', []):
                 set_module_tensor_to_device(self.model, param_name, 'meta')
         else:
             module.to('meta')
-        clean_memory()
+        if self.clean_memory_per_layer:
+            clean_memory()
         return output
 
     # ---- delegation to the underlying transformers model ------------------------------------
